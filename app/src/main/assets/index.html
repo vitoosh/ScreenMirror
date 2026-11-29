@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#000000">
+<title>DrumCam</title>
+<style>
+  :root { --red:#ff3b30; --fg:#f2f2f2; --dim:#8a8a8a; --chip:#222; --chipOn:#f2f2f2; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html, body { margin:0; height:100%; background:#000; color:var(--fg);
+    font:15px/1.3 system-ui, -apple-system, Roboto, sans-serif; overflow:hidden; user-select:none; }
+  .app { display:flex; flex-direction:column; height:100%; }
+  .view { position:relative; flex:1; min-height:0; display:flex; align-items:center; justify-content:center; background:#000; }
+  .view img { max-width:100%; max-height:100%; object-fit:contain; display:block; }
+  .placeholder { position:absolute; color:var(--dim); text-align:center; padding:16px; }
+  .badge { position:absolute; top:10px; left:10px; padding:4px 10px; border-radius:6px;
+    background:rgba(0,0,0,.6); font-weight:700; font-variant-numeric:tabular-nums; }
+  .badge.rec { background:var(--red); }
+  .badge.rec::before { content:"● "; }
+  .controls { display:flex; flex-direction:column; align-items:center; gap:14px; padding:14px 16px 22px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; justify-content:center; }
+  .chip { border:0; border-radius:999px; padding:9px 16px; background:var(--chip); color:var(--fg);
+    font:600 14px system-ui, sans-serif; min-width:56px; }
+  .chip.on { background:var(--chipOn); color:#000; }
+  .chip:disabled { opacity:.35; }
+  .rec-btn { width:84px; height:84px; border-radius:50%; border:5px solid #fff; background:transparent;
+    padding:0; display:flex; align-items:center; justify-content:center; }
+  .rec-btn span { width:62px; height:62px; border-radius:50%; background:var(--red); transition:all .15s; }
+  .rec-btn.recording span { width:32px; height:32px; border-radius:6px; }
+  .rec-btn:disabled { opacity:.4; }
+  .msg { min-height:1.3em; color:var(--dim); text-align:center; font-size:13px; }
+  .msg.err { color:#ff8a80; }
+  .msg.ok { color:#9be59b; }
+  @media (orientation: landscape) {
+    .app { flex-direction:row; }
+    .controls { width:200px; justify-content:center; padding:12px; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="view" id="view">
+    <img id="stream" alt="">
+    <div class="placeholder" id="ph">Menyambung ke kamera…</div>
+    <div class="badge" id="badge">Siap</div>
+  </div>
+  <div class="controls">
+    <div class="row" id="zoomRow"></div>
+    <button class="rec-btn" id="rec" aria-label="Rekam"><span></span></button>
+    <div class="row">
+      <button class="chip" data-q="FHD">1080p</button>
+      <button class="chip" data-q="UHD">4K</button>
+    </div>
+    <div class="msg" id="msg"></div>
+  </div>
+</div>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const img = $('stream'), ph = $('ph'), badge = $('badge'), recBtn = $('rec'), msg = $('msg'), zoomRow = $('zoomRow');
+  const qChips = [...document.querySelectorAll('[data-q]')];
+  let st = null, online = false, busy = false, zoomKey = '', localMsg = null, localMsgUntil = 0;
+
+  // --- preview ---
+  let retry = null;
+  function connectStream() {
+    clearTimeout(retry);
+    img.src = '/stream?t=' + Date.now();
+  }
+  img.onload = () => { ph.style.display = 'none'; };
+  img.onerror = () => {
+    ph.style.display = '';
+    ph.textContent = 'Preview terputus, menyambung ulang…';
+    retry = setTimeout(connectStream, 1000);
+  };
+  $('view').addEventListener('click', connectStream);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) connectStream(); });
+
+  // --- api ---
+  async function post(path) {
+    busy = true; render();
+    try {
+      const r = await fetch(path, { method: 'POST' });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || j.ok === false) flash(j.error || ('Gagal (' + r.status + ')'), true);
+    } catch (e) {
+      flash('Tidak bisa menghubungi POCO', true);
+    } finally {
+      busy = false; poll();
+    }
+  }
+  function flash(text, isErr) { localMsg = { text, isErr }; localMsgUntil = Date.now() + 4000; render(); }
+
+  recBtn.onclick = () => post(st && st.recording ? '/api/stop' : '/api/start');
+  qChips.forEach(c => c.onclick = () => post('/api/quality?q=' + c.dataset.q));
+
+  function buildZoom() {
+    const key = st.minZoom + '-' + st.maxZoom;
+    if (key === zoomKey) return;
+    zoomKey = key;
+    const opts = [];
+    if (st.minZoom < 0.99) opts.push(Math.round(st.minZoom * 10) / 10);
+    opts.push(1);
+    if (st.maxZoom >= 2) opts.push(2);
+    zoomRow.innerHTML = '';
+    opts.forEach(z => {
+      const b = document.createElement('button');
+      b.className = 'chip'; b.dataset.z = z; b.textContent = z + 'x';
+      b.onclick = () => post('/api/zoom?r=' + z);
+      zoomRow.appendChild(b);
+    });
+  }
+
+  const fmt = s => String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+
+  function render() {
+    const rec = !!(st && st.recording);
+    recBtn.classList.toggle('recording', rec);
+    recBtn.disabled = busy || !online;
+    badge.classList.toggle('rec', rec);
+    badge.textContent = !online ? 'Offline' : rec ? fmt(st.elapsed) : (st.quality === 'UHD' ? '4K' : '1080p');
+    qChips.forEach(c => { c.classList.toggle('on', st && st.quality === c.dataset.q); c.disabled = rec || busy || !online; });
+    zoomRow.querySelectorAll('[data-z]').forEach(b =>
+      b.classList.toggle('on', st && Math.abs(st.zoom - parseFloat(b.dataset.z)) < 0.05));
+
+    let text = '', cls = '';
+    if (localMsg && Date.now() < localMsgUntil) { text = localMsg.text; cls = localMsg.isErr ? 'err' : 'ok'; }
+    else if (!online) { text = 'Tidak terhubung ke POCO. Pastikan app DrumCam terbuka.'; cls = 'err'; }
+    else if (st.error) { text = st.error; cls = 'err'; }
+    else if (st.saved) { text = st.saved; cls = 'ok'; }
+    msg.textContent = text; msg.className = 'msg ' + cls;
+    if (online && st && st.preview === false) { ph.style.display = ''; ph.textContent = 'Preview tidak tersedia di mode ini'; }
+    else if (img.naturalWidth > 0) ph.style.display = 'none';
+  }
+
+  async function poll() {
+    try {
+      const r = await fetch('/api/status', { cache: 'no-store' });
+      st = await r.json();
+      if (!online) { online = true; connectStream(); }
+      buildZoom();
+    } catch (e) {
+      online = false;
+    }
+    render();
+  }
+
+  setInterval(poll, 500);
+  poll();
+  connectStream();
+})();
+</script>
+</body>
+</html>
